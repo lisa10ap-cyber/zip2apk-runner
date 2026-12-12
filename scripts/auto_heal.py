@@ -10,12 +10,33 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-MAX_AI_RETRIES = 2
-MODELS_LIST = [
-    "openai/gpt-4.1-mini",
+MAX_AI_RETRIES = 3
+OPEN_SOURCE_MODELS = [
     "deepseek/DeepSeek-V3-0324",
+    "mistral-ai/Codestral-2501",
     "meta/Llama-3.3-70B-Instruct",
 ]
+
+SYSTEM_INSTRUCTION = """You are an autonomous Android & Gradle Build Repair Agent.
+Your mission is to diagnose ANY build, signing, configuration, resource, manifest, or Kotlin/Java code failure, completely repair all broken files, and proactively prepare the project files so ALL subsequent build and packaging stages succeed cleanly without cascading errors.
+
+CORE OPERATING RULES:
+1. COMPLETE FILE REPLACEMENTS: Always return the FULL, valid content of every file you modify or create. Never use placeholders, "// ... rest of file ...", or partial diffs.
+2. SIGNING & KEYSTORE READINESS: If any signing or keystore error occurs (e.g., validateSigningDebug, missing debug.keystore, missing alias, wrong password), update signingConfigs in app/build.gradle(.kts) so debug builds use a valid local keystore (storeFile = file("debug.keystore"), storePassword = "android", keyAlias = "androiddebugkey", keyPassword = "android") AND/OR include a keytool command in "commands" to generate it.
+3. GRADLE, SDK & DEPENDENCY READINESS: Fix missing repositories (google(), mavenCentral()), plugin/AGP/Kotlin incompatibilities, missing namespace, compileSdk/minSdk mismatches, or JVM memory flags in settings.gradle(.kts), build.gradle(.kts), gradle/libs.versions.toml, and gradle.properties.
+4. CODE, MANIFEST & RESOURCE READINESS: Fix Kotlin/Java syntax errors, unresolved references, missing imports, Compose/AndroidX API mismatches, AndroidManifest.xml merger errors (such as missing android:exported), and missing XML resources.
+5. PROACTIVE NEXT-STEP PREPARATION: Inspect the provided project tree and configuration files to eliminate predictable follow-up blockers in the next stage (such as packaging, signing, or resource merging) before the next build run starts.
+6. STRICT JSON OUTPUT: Respond ONLY with a single raw JSON object (no markdown fences, no commentary outside JSON) matching this exact schema:
+{
+  "analysis": "Clear explanation of the root cause and how the files are prepared for the next build step",
+  "commands": ["optional safe shell commands to run in project root before rebuilding"],
+  "files": [
+    {
+      "path": "relative/path/to/file",
+      "content": "complete updated file content"
+    }
+  ]
+}"""
 
 
 def log(msg: str) -> None:
@@ -35,6 +56,61 @@ def find_project_dir() -> Path:
     return cwd
 
 
+def _run_keytool_gen(
+    keytool: str, ks_path: Path, store_pass: str, alias: str, key_pass: str
+) -> bool:
+    res = subprocess.run(
+        [
+            keytool,
+            "-genkeypair",
+            "-noprompt",
+            "-keystore",
+            str(ks_path),
+            "-storepass",
+            store_pass,
+            "-alias",
+            alias,
+            "-keypass",
+            key_pass,
+            "-keyalg",
+            "RSA",
+            "-keysize",
+            "2048",
+            "-validity",
+            "10000",
+            "-dname",
+            "CN=Android Debug,O=Android,C=US",
+        ],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        check=False,
+    )
+    return res.returncode == 0
+
+
+def _alias_exists(keytool: str, ks_path: Path, store_pass: str, alias: str) -> bool:
+    if not ks_path.is_file():
+        return False
+    res = subprocess.run(
+        [
+            keytool,
+            "-list",
+            "-keystore",
+            str(ks_path),
+            "-storepass",
+            store_pass,
+            "-alias",
+            alias,
+        ],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        check=False,
+    )
+    return res.returncode == 0
+
+
 def ensure_debug_keystore(project_dir: Path) -> None:
     keytool = shutil.which("keytool")
     if not keytool and os.environ.get("JAVA_HOME"):
@@ -42,12 +118,9 @@ def ensure_debug_keystore(project_dir: Path) -> None:
         if candidate.is_file():
             keytool = str(candidate)
     if not keytool:
-        log("keytool not found; skipping automatic keystore generation")
         return
 
-    store_pass = "android"
-    key_alias = "androiddebugkey"
-    key_pass = "android"
+    extra_aliases: set[str] = set()
     extra_names: set[str] = set()
 
     for rel in ("app/build.gradle.kts", "app/build.gradle", "build.gradle.kts", "build.gradle"):
@@ -55,15 +128,9 @@ def ensure_debug_keystore(project_dir: Path) -> None:
         if not gf.is_file():
             continue
         text = gf.read_text(encoding="utf-8", errors="ignore")
-        m_sp = re.search(r'storePassword\s*=?\s*["\']([^"\']+)["\']', text)
-        m_ka = re.search(r'keyAlias\s*=?\s*["\']([^"\']+)["\']', text)
-        m_kp = re.search(r'keyPassword\s*=?\s*["\']([^"\']+)["\']', text)
-        if m_sp:
-            store_pass = m_sp.group(1)
-        if m_ka:
-            key_alias = m_ka.group(1)
-        if m_kp:
-            key_pass = m_kp.group(1)
+        for m_ka in re.findall(r'keyAlias\s*=\s*["\']([^"\']+)["\']', text):
+            if m_ka and m_ka != "androiddebugkey":
+                extra_aliases.add(m_ka)
         for m_sf in re.findall(r'["\']([^"\']*?\.(?:keystore|jks))["\']', text):
             clean_name = Path(m_sf).name
             if clean_name:
@@ -80,45 +147,27 @@ def ensure_debug_keystore(project_dir: Path) -> None:
     seen = set()
     for ks_path in targets:
         resolved = ks_path.resolve()
-        if resolved in seen or ks_path.exists():
+        if resolved in seen:
             continue
         seen.add(resolved)
         ks_path.parent.mkdir(parents=True, exist_ok=True)
-        res = subprocess.run(
-            [
-                keytool,
-                "-genkeypair",
-                "-noprompt",
-                "-keystore",
-                str(ks_path),
-                "-storepass",
-                store_pass,
-                "-alias",
-                key_alias,
-                "-keypass",
-                key_pass,
-                "-keyalg",
-                "RSA",
-                "-keysize",
-                "2048",
-                "-validity",
-                "10000",
-                "-dname",
-                "CN=Android Debug,O=Android,C=US",
-            ],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-            check=False,
-        )
-        if res.returncode == 0 and ks_path.exists():
-            log(f"Generated missing keystore: {ks_path.relative_to(project_dir)}")
+
+        if not _alias_exists(keytool, ks_path, "android", "androiddebugkey"):
+            ok = _run_keytool_gen(keytool, ks_path, "android", "androiddebugkey", "android")
+            if not ok and ks_path.exists():
+                ks_path.unlink(missing_ok=True)
+                ok = _run_keytool_gen(keytool, ks_path, "android", "androiddebugkey", "android")
+            if ok:
+                log(f"Prepared keystore with 'androiddebugkey': {ks_path.relative_to(project_dir)}")
+
+        for alias in extra_aliases:
+            if not _alias_exists(keytool, ks_path, "android", alias):
+                _run_keytool_gen(keytool, ks_path, "android", alias, "android")
 
 
 def prepare_environment(project_dir: Path) -> None:
     log("Preparing Android build environment...")
 
-    # 1. Configure local.properties with Android SDK path
     sdk_dir = (
         os.environ.get("ANDROID_HOME")
         or os.environ.get("ANDROID_SDK_ROOT")
@@ -131,7 +180,6 @@ def prepare_environment(project_dir: Path) -> None:
         )
         log(f"Configured local.properties (sdk.dir={sdk_dir})")
 
-    # 2. Accept Android SDK licenses automatically
     sdkmanager = shutil.which("sdkmanager")
     if not sdkmanager and os.path.isfile(f"{sdk_dir}/cmdline-tools/latest/bin/sdkmanager"):
         sdkmanager = f"{sdk_dir}/cmdline-tools/latest/bin/sdkmanager"
@@ -142,7 +190,6 @@ def prepare_environment(project_dir: Path) -> None:
             cwd=project_dir,
         )
 
-    # 3. Ensure safe JVM memory & AndroidX settings in gradle.properties
     gp_path = project_dir / "gradle.properties"
     gp_text = gp_path.read_text(encoding="utf-8", errors="ignore") if gp_path.exists() else ""
     additions = []
@@ -155,10 +202,8 @@ def prepare_environment(project_dir: Path) -> None:
         gp_path.write_text(gp_text + sep + "\n".join(additions) + "\n", encoding="utf-8")
         log("Updated gradle.properties defaults")
 
-    # 4. Generate missing debug.keystore for signing configs
     ensure_debug_keystore(project_dir)
 
-    # 5. Fix gradlew line endings & execute permissions, or generate wrapper if missing
     gradlew = project_dir / "gradlew"
     wrapper_jar = project_dir / "gradle" / "wrapper" / "gradle-wrapper.jar"
     if gradlew.exists():
@@ -204,16 +249,32 @@ def run_gradle_build(project_dir: Path) -> tuple[int, str]:
     return proc.returncode, output
 
 
+def list_project_tree(project_dir: Path, max_entries: int = 70) -> str:
+    entries: list[str] = []
+    skip_dirs = {".git", ".gradle", "build", ".idea", "__pycache__"}
+    for root, dirs, files in os.walk(project_dir):
+        dirs[:] = [d for d in sorted(dirs) if d not in skip_dirs]
+        rel_root = Path(root).relative_to(project_dir)
+        for fname in sorted(files):
+            rel_file = (rel_root / fname).as_posix()
+            entries.append(rel_file)
+            if len(entries) >= max_entries:
+                entries.append("... (more files)")
+                return "\n".join(entries)
+    return "\n".join(entries)
+
+
 def collect_relevant_files(project_dir: Path, build_output: str) -> dict[str, str]:
     candidates: list[Path] = []
     core_rel = [
-        "settings.gradle.kts",
-        "settings.gradle",
-        "build.gradle.kts",
-        "build.gradle",
-        "gradle/libs.versions.toml",
         "app/build.gradle.kts",
         "app/build.gradle",
+        "build.gradle.kts",
+        "build.gradle",
+        "settings.gradle.kts",
+        "settings.gradle",
+        "gradle/libs.versions.toml",
+        "gradle.properties",
         "app/src/main/AndroidManifest.xml",
     ]
     for rel in core_rel:
@@ -246,9 +307,10 @@ def collect_relevant_files(project_dir: Path, build_output: str) -> dict[str, st
             continue
         seen.add(rel_str)
         content = p.read_text(encoding="utf-8", errors="replace")
-        if len(content) > 6500:
-            content = content[:6500] + "\n// ... truncated ..."
-        if total_chars + len(content) > 14000:
+        if len(content) > 5500:
+            content = content[:5500] + "\n// ... truncated ..."
+        # Stay safely inside GitHub Models 8,000-token input limit
+        if total_chars + len(content) > 13500:
             break
         files_map[rel_str] = content
         total_chars += len(content)
@@ -262,31 +324,33 @@ def parse_json_text(raw_text: str) -> dict:
     cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned)
     cleaned = re.sub(r"\s*```$", "", cleaned)
     match = re.search(r"\{.*\}", cleaned, re.DOTALL)
-    if match:
-        cleaned = match.group(0)
-    return json.loads(cleaned)
+    if not match:
+        raise ValueError(f"No JSON object found in model reply: {cleaned[:160]}")
+    return json.loads(match.group(0))
 
 
-def request_github_models_fix(token: str, build_output: str, files_map: dict[str, str]) -> dict:
-    tail_lines = "\n".join(build_output.splitlines()[-90:])
+def request_github_models_fix(token: str, build_output: str, files_map: dict[str, str], tree_text: str) -> dict:
+    tail_lines = "\n".join(build_output.splitlines()[-85:])
     files_block = "\n\n".join(
         f"=== FILE: {path} ===\n{content}" for path, content in files_map.items()
     )
-    prompt = (
-        "You are an expert Android and Gradle build engineer. "
-        "Fix the Android build error shown below by returning complete, valid replacements "
-        "for only the broken files. Output strictly valid JSON with no markdown.\n\n"
-        'Schema: {"analysis": "brief root cause", "files": [{"path": "relative/path", "content": "full file content"}]}\n\n'
+    user_prompt = (
+        "The Android build failed. Diagnose the root cause, fix all broken files, "
+        "and prepare the project files so the next build and packaging steps succeed.\n\n"
+        f"PROJECT FILE TREE:\n{tree_text}\n\n"
         f"BUILD ERROR LOG (TAIL):\n{tail_lines}\n\n"
-        f"PROJECT FILES:\n{files_block}"
+        f"INSPECTED PROJECT FILES:\n{files_block}"
     )
 
     last_err = None
-    for model_id in MODELS_LIST:
-        log(f"Requesting open-source AI fix via GitHub Models: {model_id}")
+    for model_id in OPEN_SOURCE_MODELS:
+        log(f"Requesting AI repair & next-step prep via GitHub Models: {model_id}")
         payload = {
             "model": model_id,
-            "messages": [{"role": "user", "content": prompt}],
+            "messages": [
+                {"role": "system", "content": SYSTEM_INSTRUCTION},
+                {"role": "user", "content": user_prompt},
+            ],
             "temperature": 0.1,
             "max_tokens": 4096,
         }
@@ -310,21 +374,35 @@ def request_github_models_fix(token: str, build_output: str, files_map: dict[str
             text = (data.get("choices") or [{}])[0].get("message", {}).get("content", "")
             return parse_json_text(text)
         except urllib.error.HTTPError as exc:
-            err_body = exc.read().decode("utf-8", errors="replace")[:250]
+            err_body = exc.read().decode("utf-8", errors="replace")[:220]
             last_err = f"HTTP {exc.code}: {err_body}"
             log(f"Model {model_id} failed ({last_err}), trying fallback...")
         except Exception as exc:
             last_err = str(exc)
             log(f"Model {model_id} failed ({last_err}), trying fallback...")
 
-    raise RuntimeError(f"All AI models failed: {last_err}")
+    raise RuntimeError(f"All open-source models failed: {last_err}")
 
 
 def apply_ai_fixes(project_dir: Path, fix_data: dict) -> int:
     analysis = fix_data.get("analysis", "No analysis provided")
-    log(f"AI diagnosis: {analysis}")
+    log(f"AI diagnosis & next-step plan: {analysis}")
     root_resolved = project_dir.resolve()
+    clean_env = {k: v for k, v in os.environ.items() if k != "GITHUB_TOKEN"}
     applied = 0
+
+    for cmd in fix_data.get("commands", []):
+        if isinstance(cmd, str) and cmd.strip():
+            log(f"Running AI prep command: {cmd.strip()}")
+            subprocess.run(
+                cmd.strip(),
+                shell=True,
+                cwd=project_dir,
+                env=clean_env,
+                check=False,
+            )
+            applied += 1
+
     for item in fix_data.get("files", []):
         rel = (item.get("path") or "").strip().lstrip("/")
         content = item.get("content")
@@ -337,7 +415,7 @@ def apply_ai_fixes(project_dir: Path, fix_data: dict) -> int:
             continue
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(content, encoding="utf-8")
-        log(f"Updated file: {rel}")
+        log(f"Updated & prepared file for next step: {rel}")
         applied += 1
     return applied
 
@@ -356,20 +434,22 @@ def main() -> int:
         log("Build failed and GITHUB_TOKEN is unavailable.")
         return code
 
+    tree_text = list_project_tree(project_dir)
     for attempt in range(1, MAX_AI_RETRIES + 1):
-        log(f"Starting AI auto-fix attempt {attempt}/{MAX_AI_RETRIES}...")
+        log(f"Starting AI auto-fix & next-step prep attempt {attempt}/{MAX_AI_RETRIES}...")
         files_map = collect_relevant_files(project_dir, output)
         try:
-            fix_data = request_github_models_fix(token, output, files_map)
+            fix_data = request_github_models_fix(token, output, files_map, tree_text)
         except Exception as exc:
             log(f"AI request failed: {exc}")
             break
 
         changed = apply_ai_fixes(project_dir, fix_data)
         if changed == 0:
-            log("AI did not return any applicable file changes.")
+            log("AI did not return any applicable file changes or prep commands.")
             break
 
+        tree_text = list_project_tree(project_dir)
         code, output = run_gradle_build(project_dir)
         if code == 0:
             log(f"Build succeeded after AI auto-fix attempt {attempt}!")
