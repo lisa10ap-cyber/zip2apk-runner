@@ -86,11 +86,12 @@ jobs:
           fi
           echo "validated_task=$GRADLE_TASK" >> "$GITHUB_OUTPUT"
 
-      - name: Checkout auto-heal script
+      - name: Checkout auto-heal script and skills
         uses: actions/checkout@v4
         with:
-          sparse-checkout: scripts
-          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            scripts
+            skills
 
       - name: Set up OpenJDK ${{ inputs.jdk_version }}
         uses: actions/setup-java@v4
@@ -131,7 +132,7 @@ jobs:
               "message": "Ephemeral cloud runner started environment prep and Gradle compilation.",
               "github_run_id": int(os.environ["RUN_ID"]),
               "github_run_url": os.environ["RUN_URL"],
-              "logs": ["[RUNNER] Provisioned Ubuntu runner with OpenJDK, Android SDK, and Auto-Heal AI."]
+              "logs": ["[RUNNER] Provisioned Ubuntu runner with OpenJDK, Android SDK, and Skill-Guided Auto-Heal AI."]
           }).encode("utf-8")
           req = urllib.request.Request(
               os.environ["CALLBACK_URL"],
