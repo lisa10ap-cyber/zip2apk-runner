@@ -11,11 +11,7 @@ import urllib.request
 from pathlib import Path
 
 MAX_AI_RETRIES = 3
-MODELS = [
-    "deepseek/DeepSeek-V3-0324",
-    "mistral-ai/Codestral-2501",
-    "meta/Llama-3.3-70B-Instruct",
-]
+DEFAULT_GRADLE_VERSION = "8.11.1"
 
 
 def log(msg: str) -> None:
@@ -32,7 +28,7 @@ def load_skill_tunnel() -> str:
             log(f"Loaded skill from GitHub tunnel: skills/{md.name}")
     skill_text = "\n\n".join(chunks).strip()
     if not skill_text:
-        skill_text = "You are an expert Android & Gradle Build Engineer. Fix all errors and prepare files for the next build stage."
+        skill_text = "You are a Senior Android & Gradle Build Engineer. Fix all errors and prepare files for the next stage."
     return (
         f"{skill_text}\n\n"
         "OUTPUT FORMAT (STRICT RAW JSON ONLY, NO MARKDOWN):\n"
@@ -49,8 +45,36 @@ def find_project_dir() -> Path:
     for child in sorted(cwd.iterdir()):
         if child.is_dir() and not child.name.startswith("."):
             if any((child / m).exists() for m in markers):
+                log(f"Found Android project inside subfolder: {child.name}")
                 return child
     return cwd
+
+
+def set_gradle_wrapper_version(project_dir: Path, version: str) -> bool:
+    props = project_dir / "gradle" / "wrapper" / "gradle-wrapper.properties"
+    if not props.is_file():
+        sys_gradle = shutil.which("gradle")
+        if sys_gradle:
+            subprocess.run(
+                [sys_gradle, "wrapper", "--gradle-version", version],
+                cwd=project_dir,
+                check=False,
+            )
+    if props.is_file():
+        text = props.read_text(encoding="utf-8", errors="ignore")
+        new_url = f"distributionUrl=https\\://services.gradle.org/distributions/gradle-{version}-bin.zip"
+        if "distributionUrl=" in text:
+            text = re.sub(r"distributionUrl=.*", new_url, text)
+        else:
+            text = text.rstrip() + "\n" + new_url + "\n"
+        props.write_text(text, encoding="utf-8")
+        gradlew = project_dir / "gradlew"
+        if gradlew.exists():
+            gradlew.write_bytes(gradlew.read_bytes().replace(b"\r\n", b"\n"))
+            gradlew.chmod(gradlew.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+        log(f"Configured Gradle wrapper version: {version}")
+        return True
+    return False
 
 
 def ensure_keystores(project_dir: Path) -> None:
@@ -111,18 +135,44 @@ def prepare_environment(project_dir: Path) -> None:
         gradlew.write_bytes(gradlew.read_bytes().replace(b"\r\n", b"\n"))
         gradlew.chmod(gradlew.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
     if not gradlew.exists() or not wrapper_jar.exists():
-        sys_gradle = shutil.which("gradle")
-        if sys_gradle:
-            subprocess.run([sys_gradle, "wrapper", "--gradle-version", "8.7"], cwd=project_dir, check=False)
-            if gradlew.exists():
-                gradlew.chmod(gradlew.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+        set_gradle_wrapper_version(project_dir, DEFAULT_GRADLE_VERSION)
+
+
+def apply_skill_rule_repairs(project_dir: Path, build_output: str) -> bool:
+    changed = False
+
+    # Rule 1: Auto-upgrade Gradle wrapper when AGP demands a newer Gradle version
+    m_gradle = re.search(r"Minimum supported Gradle version is ([0-9]+(?:\.[0-9]+)+)", build_output)
+    if m_gradle:
+        req_ver = m_gradle.group(1)
+        log(f"Skill Repair: Upgrading Gradle wrapper to required version {req_ver}...")
+        if set_gradle_wrapper_version(project_dir, req_ver):
+            changed = True
+
+    # Rule 2: Auto-inject missing namespace from AndroidManifest package attribute
+    if "Namespace not specified" in build_output:
+        manifest = project_dir / "app" / "src" / "main" / "AndroidManifest.xml"
+        if manifest.is_file():
+            m_pkg = re.search(r'package\s*=\s*["\']([^"\']+)["\']', manifest.read_text(encoding="utf-8", errors="ignore"))
+            if m_pkg:
+                pkg = m_pkg.group(1)
+                for bg in (project_dir / "app" / "build.gradle.kts", project_dir / "app" / "build.gradle"):
+                    if bg.is_file():
+                        txt = bg.read_text(encoding="utf-8", errors="ignore")
+                        if "namespace" not in txt and "android {" in txt:
+                            txt = txt.replace("android {", f'android {{\n    namespace = "{pkg}"', 1)
+                            bg.write_text(txt, encoding="utf-8")
+                            log(f"Skill Repair: Injected namespace '{pkg}' into {bg.name}")
+                            changed = True
+
+    return changed
 
 
 def run_gradle(project_dir: Path) -> tuple[int, str]:
     task = os.environ.get("GRADLE_TASK", ":app:assembleDebug").strip() or ":app:assembleDebug"
     gradlew = project_dir / "gradlew"
     cmd = ["./gradlew", task, "--no-daemon", "--stacktrace"] if gradlew.exists() else ["gradle", task, "--no-daemon", "--stacktrace"]
-    clean_env = {k: v for k, v in os.environ.items() if k != "GITHUB_TOKEN"}
+    clean_env = {k: v for k, v in os.environ.items() if k not in ("GITHUB_TOKEN", "GROQ_API_KEY", "OPENROUTER_API_KEY")}
     log(f"Running: {' '.join(cmd)}")
     proc = subprocess.run(cmd, cwd=project_dir, env=clean_env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
     out = proc.stdout or ""
@@ -163,14 +213,27 @@ def collect_context(project_dir: Path, build_output: str) -> dict[str, str]:
     return result
 
 
-def call_ai(token: str, system_skill: str, build_output: str, files_map: dict[str, str]) -> dict:
+def call_free_ai(system_skill: str, build_output: str, files_map: dict[str, str]) -> dict | None:
+    providers = []
+    groq_key = os.environ.get("GROQ_API_KEY", "").strip()
+    or_key = os.environ.get("OPENROUTER_API_KEY", "").strip()
+    if groq_key:
+        providers.append(("https://api.groq.com/openai/v1/chat/completions", groq_key, "openai/gpt-oss-120b"))
+        providers.append(("https://api.groq.com/openai/v1/chat/completions", groq_key, "openai/gpt-oss-20b"))
+    if or_key:
+        providers.append(("https://openrouter.ai/api/v1/chat/completions", or_key, "openrouter/free"))
+        providers.append(("https://openrouter.ai/api/v1/chat/completions", or_key, "google/gemma-4-31b-it:free"))
+
+    if not providers:
+        log("No external LLM API key set; relying on built-in Skill Tunnel rules.")
+        return None
+
     tail = "\n".join(build_output.splitlines()[-80:])
     fblock = "\n\n".join(f"=== {k} ===\n{v}" for k, v in files_map.items())
     user_msg = f"Repair this Android build failure and prepare files for next stages:\n\nERROR LOG:\n{tail}\n\nFILES:\n{fblock}"
 
-    last_err = None
-    for model in MODELS:
-        log(f"Calling model with skill tunnel: {model}")
+    for url, key, model in providers:
+        log(f"Calling open-source model ({model})...")
         body = json.dumps({
             "model": model,
             "messages": [
@@ -181,12 +244,10 @@ def call_ai(token: str, system_skill: str, build_output: str, files_map: dict[st
             "max_tokens": 4096,
         }).encode("utf-8")
         req = urllib.request.Request(
-            "https://models.github.ai/inference/chat/completions",
+            url,
             data=body,
             headers={
-                "Accept": "application/vnd.github+json",
-                "Authorization": f"Bearer {token}",
-                "X-GitHub-Api-Version": "2022-11-28",
+                "Authorization": f"Bearer {key}",
                 "Content-Type": "application/json",
             },
             method="POST",
@@ -198,19 +259,17 @@ def call_ai(token: str, system_skill: str, build_output: str, files_map: dict[st
             content = (data.get("choices") or [{}])[0].get("message", {}).get("content", "").strip()
             content = re.sub(r"^```(?:json)?\s*|\s*```$", "", content)
             m = re.search(r"\{.*\}", content, re.DOTALL)
-            if not m:
-                raise ValueError("No JSON object returned")
-            return json.loads(m.group(0))
+            if m:
+                return json.loads(m.group(0))
         except Exception as exc:
-            last_err = exc
             log(f"Model {model} failed: {exc}")
-    raise RuntimeError(f"All models failed: {last_err}")
+    return None
 
 
-def apply_repairs(project_dir: Path, plan: dict) -> int:
+def apply_ai_plan(project_dir: Path, plan: dict) -> int:
     log(f"AI Repair Plan: {plan.get('analysis', '')}")
     root_res = project_dir.resolve()
-    clean_env = {k: v for k, v in os.environ.items() if k != "GITHUB_TOKEN"}
+    clean_env = {k: v for k, v in os.environ.items() if k not in ("GITHUB_TOKEN", "GROQ_API_KEY", "OPENROUTER_API_KEY")}
     count = 0
     for cmd in plan.get("commands", []):
         if isinstance(cmd, str) and cmd.strip():
@@ -244,24 +303,18 @@ def main() -> int:
         log("APK build succeeded!")
         return 0
 
-    token = os.environ.get("GITHUB_TOKEN", "").strip()
-    if not token:
-        log("GITHUB_TOKEN missing.")
-        return code
-
     for attempt in range(1, MAX_AI_RETRIES + 1):
-        log(f"Skill-guided AI repair attempt {attempt}/{MAX_AI_RETRIES}...")
-        ctx = collect_context(project_dir, out)
-        try:
-            plan = call_ai(token, system_skill, out, ctx)
-        except Exception as exc:
-            log(f"AI call error: {exc}")
-            break
-        if apply_repairs(project_dir, plan) == 0:
-            break
+        log(f"Skill-guided repair cycle {attempt}/{MAX_AI_RETRIES}...")
+        fixed_by_rule = apply_skill_rule_repairs(project_dir, out)
+        if not fixed_by_rule:
+            ctx = collect_context(project_dir, out)
+            plan = call_free_ai(system_skill, out, ctx)
+            if not plan or apply_ai_plan(project_dir, plan) == 0:
+                break
+
         code, out = run_gradle(project_dir)
         if code == 0:
-            log(f"APK build succeeded after skill repair #{attempt}!")
+            log(f"APK build succeeded after repair cycle #{attempt}!")
             return 0
 
     return code or 1
