@@ -37,7 +37,7 @@ def find_project_dir() -> Path:
 def prepare_environment(project_dir: Path) -> None:
     log("Preparing Android build environment...")
 
-    # 1. Set Android SDK path in local.properties
+    # 1. Configure local.properties with Android SDK path
     sdk_dir = (
         os.environ.get("ANDROID_HOME")
         or os.environ.get("ANDROID_SDK_ROOT")
@@ -66,7 +66,7 @@ def prepare_environment(project_dir: Path) -> None:
     gp_text = gp_path.read_text(encoding="utf-8", errors="ignore") if gp_path.exists() else ""
     additions = []
     if "org.gradle.jvmargs" not in gp_text:
-        additions.append("org.gradle.jvmargs=-Xmx3072m -Dfile.encoding=UTF-8")
+        additions.append("org.gradle.jvmargs=-Xmx2048m -Dfile.encoding=UTF-8")
     if "android.useAndroidX" not in gp_text:
         additions.append("android.useAndroidX=true")
     if additions:
@@ -97,16 +97,20 @@ def prepare_environment(project_dir: Path) -> None:
 
 
 def run_gradle_build(project_dir: Path) -> tuple[int, str]:
+    task = os.environ.get("GRADLE_TASK", ":app:assembleDebug").strip() or ":app:assembleDebug"
     gradlew = project_dir / "gradlew"
     cmd = (
-        ["./gradlew", "assembleDebug", "--stacktrace"]
+        ["./gradlew", task, "--no-daemon", "--stacktrace"]
         if gradlew.exists()
-        else ["gradle", "assembleDebug", "--stacktrace"]
+        else ["gradle", task, "--no-daemon", "--stacktrace"]
     )
+    # Strip GITHUB_TOKEN from child Gradle process for security isolation
+    clean_env = {k: v for k, v in os.environ.items() if k != "GITHUB_TOKEN"}
     log(f"Running build command: {' '.join(cmd)}")
     proc = subprocess.run(
         cmd,
         cwd=project_dir,
+        env=clean_env,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         text=True,
@@ -161,7 +165,6 @@ def collect_relevant_files(project_dir: Path, build_output: str) -> dict[str, st
         content = p.read_text(encoding="utf-8", errors="replace")
         if len(content) > 6500:
             content = content[:6500] + "\n// ... truncated ..."
-        # Keep total payload safely under GitHub Models 8,000-token free limit
         if total_chars + len(content) > 14000:
             break
         files_map[rel_str] = content
