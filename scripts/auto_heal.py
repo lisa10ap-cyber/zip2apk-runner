@@ -6,13 +6,14 @@ import shutil
 import stat
 import subprocess
 import sys
+import urllib.error
 import urllib.request
 from pathlib import Path
 
 MAX_AI_RETRIES = 2
-OPEN_SOURCE_MODELS = [
+MODELS_LIST = [
+    "openai/gpt-4.1-mini",
     "deepseek/DeepSeek-V3-0324",
-    "mistral-ai/Codestral-2501",
     "meta/Llama-3.3-70B-Instruct",
 ]
 
@@ -32,6 +33,86 @@ def find_project_dir() -> Path:
                 log(f"Found Android project inside subfolder: {child.name}")
                 return child
     return cwd
+
+
+def ensure_debug_keystore(project_dir: Path) -> None:
+    keytool = shutil.which("keytool")
+    if not keytool and os.environ.get("JAVA_HOME"):
+        candidate = Path(os.environ["JAVA_HOME"]) / "bin" / "keytool"
+        if candidate.is_file():
+            keytool = str(candidate)
+    if not keytool:
+        log("keytool not found; skipping automatic keystore generation")
+        return
+
+    store_pass = "android"
+    key_alias = "androiddebugkey"
+    key_pass = "android"
+    extra_names: set[str] = set()
+
+    for rel in ("app/build.gradle.kts", "app/build.gradle", "build.gradle.kts", "build.gradle"):
+        gf = project_dir / rel
+        if not gf.is_file():
+            continue
+        text = gf.read_text(encoding="utf-8", errors="ignore")
+        m_sp = re.search(r'storePassword\s*=?\s*["\']([^"\']+)["\']', text)
+        m_ka = re.search(r'keyAlias\s*=?\s*["\']([^"\']+)["\']', text)
+        m_kp = re.search(r'keyPassword\s*=?\s*["\']([^"\']+)["\']', text)
+        if m_sp:
+            store_pass = m_sp.group(1)
+        if m_ka:
+            key_alias = m_ka.group(1)
+        if m_kp:
+            key_pass = m_kp.group(1)
+        for m_sf in re.findall(r'["\']([^"\']*?\.(?:keystore|jks))["\']', text):
+            clean_name = Path(m_sf).name
+            if clean_name:
+                extra_names.add(clean_name)
+
+    targets = [project_dir / "debug.keystore"]
+    if (project_dir / "app").is_dir():
+        targets.append(project_dir / "app" / "debug.keystore")
+    for name in extra_names:
+        targets.append(project_dir / name)
+        if (project_dir / "app").is_dir():
+            targets.append(project_dir / "app" / name)
+
+    seen = set()
+    for ks_path in targets:
+        resolved = ks_path.resolve()
+        if resolved in seen or ks_path.exists():
+            continue
+        seen.add(resolved)
+        ks_path.parent.mkdir(parents=True, exist_ok=True)
+        res = subprocess.run(
+            [
+                keytool,
+                "-genkeypair",
+                "-noprompt",
+                "-keystore",
+                str(ks_path),
+                "-storepass",
+                store_pass,
+                "-alias",
+                key_alias,
+                "-keypass",
+                key_pass,
+                "-keyalg",
+                "RSA",
+                "-keysize",
+                "2048",
+                "-validity",
+                "10000",
+                "-dname",
+                "CN=Android Debug,O=Android,C=US",
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            check=False,
+        )
+        if res.returncode == 0 and ks_path.exists():
+            log(f"Generated missing keystore: {ks_path.relative_to(project_dir)}")
 
 
 def prepare_environment(project_dir: Path) -> None:
@@ -74,7 +155,10 @@ def prepare_environment(project_dir: Path) -> None:
         gp_path.write_text(gp_text + sep + "\n".join(additions) + "\n", encoding="utf-8")
         log("Updated gradle.properties defaults")
 
-    # 4. Fix gradlew line endings & execute permissions, or generate wrapper if missing
+    # 4. Generate missing debug.keystore for signing configs
+    ensure_debug_keystore(project_dir)
+
+    # 5. Fix gradlew line endings & execute permissions, or generate wrapper if missing
     gradlew = project_dir / "gradlew"
     wrapper_jar = project_dir / "gradle" / "wrapper" / "gradle-wrapper.jar"
     if gradlew.exists():
@@ -104,7 +188,6 @@ def run_gradle_build(project_dir: Path) -> tuple[int, str]:
         if gradlew.exists()
         else ["gradle", task, "--no-daemon", "--stacktrace"]
     )
-    # Strip GITHUB_TOKEN from child Gradle process for security isolation
     clean_env = {k: v for k, v in os.environ.items() if k != "GITHUB_TOKEN"}
     log(f"Running build command: {' '.join(cmd)}")
     proc = subprocess.run(
@@ -173,7 +256,9 @@ def collect_relevant_files(project_dir: Path, build_output: str) -> dict[str, st
 
 
 def parse_json_text(raw_text: str) -> dict:
-    cleaned = raw_text.strip()
+    cleaned = (raw_text or "").strip()
+    if not cleaned:
+        raise ValueError("Model returned empty content")
     cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned)
     cleaned = re.sub(r"\s*```$", "", cleaned)
     match = re.search(r"\{.*\}", cleaned, re.DOTALL)
@@ -197,12 +282,13 @@ def request_github_models_fix(token: str, build_output: str, files_map: dict[str
     )
 
     last_err = None
-    for model_id in OPEN_SOURCE_MODELS:
+    for model_id in MODELS_LIST:
         log(f"Requesting open-source AI fix via GitHub Models: {model_id}")
         payload = {
             "model": model_id,
             "messages": [{"role": "user", "content": prompt}],
             "temperature": 0.1,
+            "max_tokens": 4096,
         }
         req = urllib.request.Request(
             "https://models.github.ai/inference/chat/completions",
@@ -217,14 +303,21 @@ def request_github_models_fix(token: str, build_output: str, files_map: dict[str
         )
         try:
             with urllib.request.urlopen(req, timeout=90) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
-            text = data["choices"][0]["message"]["content"]
+                raw_resp = resp.read().decode("utf-8", errors="replace")
+            if not raw_resp.strip():
+                raise ValueError("Empty HTTP 200 response body")
+            data = json.loads(raw_resp)
+            text = (data.get("choices") or [{}])[0].get("message", {}).get("content", "")
             return parse_json_text(text)
+        except urllib.error.HTTPError as exc:
+            err_body = exc.read().decode("utf-8", errors="replace")[:250]
+            last_err = f"HTTP {exc.code}: {err_body}"
+            log(f"Model {model_id} failed ({last_err}), trying fallback...")
         except Exception as exc:
-            last_err = exc
-            log(f"Model {model_id} failed ({exc}), trying fallback...")
+            last_err = str(exc)
+            log(f"Model {model_id} failed ({last_err}), trying fallback...")
 
-    raise RuntimeError(f"All open-source models failed: {last_err}")
+    raise RuntimeError(f"All AI models failed: {last_err}")
 
 
 def apply_ai_fixes(project_dir: Path, fix_data: dict) -> int:
