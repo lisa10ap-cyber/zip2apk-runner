@@ -1,0 +1,68 @@
+name: ZIP2APK Automated Tests & Debug APK
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  backend-tests:
+    name: Backend Unit & API Security Tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: backend
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install backend dependencies
+        run: pip install -r requirements.txt
+
+      - name: Run security and project detection unit tests
+        run: python -m unittest discover -s tests -p "test_security_*.py" -v
+
+      - name: Run FastAPI endpoint tests
+        run: pytest -v
+
+  android-app-check:
+    name: Android App Unit Tests & Debug APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Run Android Robolectric & Unit Tests
+        run: |
+          chmod +x gradlew
+          ./gradlew :app:testDebugUnitTest --no-daemon
+
+      - name: Build ZIP2APK Debug APK
+        run: ./gradlew :app:assembleDebug --no-daemon
+
+      - name: Upload ZIP2APK Client Debug APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: zip2apk-client-debug-apk
+          path: app/build/outputs/apk/debug/*.apk
+          retention-days: 7

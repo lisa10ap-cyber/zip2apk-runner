@@ -1,0 +1,26 @@
+<resources>
+    <string name="app_name">Zip2Apk</string>
+    <string name="brand_header">ZIP2APK</string>
+    <string name="badge_builder">Builder</string>
+    <string name="upload_card_title">Upload Your ZIP Project</string>
+    <string name="upload_card_subtitle">Select your source code ZIP file</string>
+    <string name="upload_card_subtitle_bn">আপনার Android প্রজেক্টের ZIP ফাইল নির্বাচন করুন</string>
+    <string name="action_choose_zip">Choose ZIP File</string>
+    <string name="action_change_zip">Change ZIP File</string>
+    <string name="section_project_status">PROJECT STATUS</string>
+    <string name="status_waiting_for_zip">Waiting for ZIP</string>
+    <string name="status_idle">Idle</string>
+    <string name="action_build_apk">BUILD APK</string>
+    <string name="action_rebuild_apk">RETRY BUILD</string>
+    <string name="apk_card_title">Your APK</string>
+    <string name="apk_empty_hint_bn">Build শেষ হলে APK এখানে দেখা যাবে।</string>
+    <string name="apk_empty_hint_en">Your compiled Debug APK will appear here after the build completes.</string>
+    <string name="action_download_apk">DOWNLOAD APK</string>
+    <string name="action_view_logs">View Build Logs</string>
+    <string name="nav_builder">Builder</string>
+    <string name="nav_logs">Logs</string>
+    <string name="nav_history">History</string>
+    <string name="nav_setup">Setup</string>
+    <string name="install_guide_title">How to Install Your APK</string>
+    <string name="install_guide_body">1. Open your phone\'s Files or Downloads app.\n2. Tap the downloaded .apk file.\n3. If Android asks to allow installing unknown apps from Files, tap Settings and turn on Allow from this source.\n4. Return and tap Install.\n\nবাংলা নির্দেশনা:\n১. ফোনের Files বা Downloads অ্যাপ খুলুন।\n২. ডাউনলোড করা .apk ফাইলে ট্যাপ করুন।\n৩. Android যদি permission চায়, Settings থেকে Allow from this source চালু করে Install করুন।</string>
+</resources>

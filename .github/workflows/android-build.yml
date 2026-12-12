@@ -1,0 +1,315 @@
+name: ZIP2APK Cloud Android Builder
+
+run-name: "ZIP2APK Build ${{ inputs.build_id }}"
+
+on:
+  workflow_dispatch:
+    inputs:
+      build_id:
+        description: "Unique UUIDv4 build identifier"
+        required: true
+        type: string
+      source_url:
+        description: "HTTPS URL to fetch the validated ZIP archive"
+        required: true
+        type: string
+      callback_url:
+        description: "Optional HTTPS status callback URL"
+        required: false
+        default: ""
+        type: string
+      worker_token:
+        description: "Ephemeral per-job authentication token"
+        required: true
+        type: string
+      project_root:
+        description: "Relative Android project root inside ZIP"
+        required: false
+        default: "."
+        type: string
+      gradle_task:
+        description: "Validated Gradle assembleDebug task"
+        required: false
+        default: ":app:assembleDebug"
+        type: string
+      jdk_version:
+        description: "Compatible JDK major version (11, 17, or 21)"
+        required: false
+        default: "17"
+        type: choice
+        options:
+          - "11"
+          - "17"
+          - "21"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: zip2apk-build-${{ inputs.build_id }}
+  cancel-in-progress: false
+
+jobs:
+  build-android-apk:
+    name: Build Debug APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Validate workflow inputs
+        id: validate
+        shell: bash
+        env:
+          BUILD_ID: ${{ inputs.build_id }}
+          SOURCE_URL: ${{ inputs.source_url }}
+          GRADLE_TASK: ${{ inputs.gradle_task }}
+          PROJECT_ROOT: ${{ inputs.project_root }}
+          JDK_VERSION: ${{ inputs.jdk_version }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$BUILD_ID" =~ ^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$ ]]; then
+            echo "Invalid build_id format"
+            exit 1
+          fi
+          if [[ ! "$SOURCE_URL" =~ ^https:// ]]; then
+            echo "source_url must use HTTPS"
+            exit 1
+          fi
+          if [[ ! "$GRADLE_TASK" =~ ^(:[A-Za-z][A-Za-z0-9_-]*)*:?assembleDebug$ ]]; then
+            echo "Invalid or unsupported Gradle task: $GRADLE_TASK"
+            exit 1
+          fi
+          if [[ "$PROJECT_ROOT" == *".."* || "$PROJECT_ROOT" == /* ]]; then
+            echo "Invalid project_root path"
+            exit 1
+          fi
+          echo "validated_task=$GRADLE_TASK" >> "$GITHUB_OUTPUT"
+
+      - name: Set up OpenJDK ${{ inputs.jdk_version }}
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: ${{ inputs.jdk_version }}
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Report BUILDING status
+        if: inputs.callback_url != ''
+        shell: bash
+        env:
+          CALLBACK_URL: ${{ inputs.callback_url }}
+          WORKER_TOKEN: ${{ inputs.worker_token }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_URL: "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+        run: |
+          python3 - <<'PY'
+          import json, os, urllib.request
+          payload = json.dumps({
+              "status": "BUILDING",
+              "message": "Ephemeral cloud runner started Gradle compilation.",
+              "github_run_id": int(os.environ["RUN_ID"]),
+              "github_run_url": os.environ["RUN_URL"],
+              "logs": ["[RUNNER] Provisioned Ubuntu runner with OpenJDK and Android SDK."]
+          }).encode("utf-8")
+          req = urllib.request.Request(
+              os.environ["CALLBACK_URL"],
+              data=payload,
+              headers={
+                  "Content-Type": "application/json",
+                  "X-Worker-Token": os.environ["WORKER_TOKEN"],
+              },
+              method="POST",
+          )
+          try:
+              with urllib.request.urlopen(req, timeout=15):
+                  pass
+          except Exception as exc:
+              print(f"Non-fatal callback error: {exc}")
+          PY
+
+      - name: Download and safely extract ZIP into ephemeral workspace
+        id: extract
+        shell: bash
+        env:
+          SOURCE_URL: ${{ inputs.source_url }}
+          WORKER_TOKEN: ${{ inputs.worker_token }}
+          PROJECT_ROOT: ${{ inputs.project_root }}
+        run: |
+          set -euo pipefail
+          WORKSPACE="/tmp/zip2apk_workspace"
+          rm -rf "$WORKSPACE"
+          mkdir -p "$WORKSPACE/src"
+
+          curl --fail --silent --show-error --location \
+            --max-filesize 52428800 \
+            -H "X-Worker-Token: $WORKER_TOKEN" \
+            "$SOURCE_URL" -o "$WORKSPACE/source.zip"
+
+          python3 - <<'PY'
+          import os, posixpath, stat, zipfile
+          from pathlib import Path
+
+          zip_path = Path("/tmp/zip2apk_workspace/source.zip")
+          dest = Path("/tmp/zip2apk_workspace/src").resolve()
+          max_bytes = 200 * 1024 * 1024
+          max_files = 4000
+          written = 0
+          count = 0
+
+          with zipfile.ZipFile(zip_path, "r") as zf:
+              for info in zf.infolist():
+                  raw = info.filename.replace("\\", "/")
+                  if "\x00" in raw or raw.startswith("/") or ".." in raw.split("/"):
+                      raise SystemExit(f"Blocked unsafe path: {info.filename}")
+                  mode = (info.external_attr >> 16) & 0xFFFF
+                  if stat.S_ISLNK(mode):
+                      raise SystemExit(f"Blocked symlink: {info.filename}")
+                  if info.is_dir():
+                      continue
+                  count += 1
+                  if count > max_files:
+                      raise SystemExit("Exceeded max file count")
+                  target = (dest / raw).resolve()
+                  if not target.is_relative_to(dest):
+                      raise SystemExit(f"Path escape blocked: {info.filename}")
+                  target.parent.mkdir(parents=True, exist_ok=True)
+                  with zf.open(info, "r") as src, target.open("wb") as out:
+                      while chunk := src.read(65536):
+                          written += len(chunk)
+                          if written > max_bytes:
+                              raise SystemExit("Exceeded max extracted size")
+                          out.write(chunk)
+          print(f"Extracted {count} files ({written} bytes) safely.")
+          PY
+
+          rm -f "$WORKSPACE/source.zip"
+          BUILD_DIR="$WORKSPACE/src"
+          if [[ "$PROJECT_ROOT" != "." && "$PROJECT_ROOT" != "" ]]; then
+            BUILD_DIR="$WORKSPACE/src/$PROJECT_ROOT"
+          fi
+          if [[ ! -d "$BUILD_DIR" ]]; then
+            echo "Detected project root does not exist: $BUILD_DIR"
+            exit 1
+          fi
+          echo "build_dir=$BUILD_DIR" >> "$GITHUB_OUTPUT"
+
+      - name: Compile Android Debug APK (isolated from runner secrets)
+        id: compile
+        shell: bash
+        env:
+          BUILD_DIR: ${{ steps.extract.outputs.build_dir }}
+          GRADLE_TASK: ${{ steps.validate.outputs.validated_task }}
+          GRADLE_OPTS: "-Xmx2048m -Dorg.gradle.daemon=false -Dorg.gradle.workers.max=2"
+        run: |
+          set -euo pipefail
+          cd "$BUILD_DIR"
+
+          # Accept Android SDK licenses and ensure local.properties points to runner SDK
+          yes | sdkmanager --licenses >/dev/null 2>&1 || true
+          if [[ -n "${ANDROID_HOME:-}" ]]; then
+            printf "sdk.dir=%s\n" "$ANDROID_HOME" > local.properties
+          elif [[ -n "${ANDROID_SDK_ROOT:-}" ]]; then
+            printf "sdk.dir=%s\n" "$ANDROID_SDK_ROOT" > local.properties
+          fi
+
+          LOG_FILE="/tmp/zip2apk_build.log"
+          if [[ -f "./gradlew" ]]; then
+            chmod +x ./gradlew
+            ./gradlew "$GRADLE_TASK" --no-daemon --stacktrace 2>&1 | tee "$LOG_FILE"
+          else
+            gradle "$GRADLE_TASK" --no-daemon --stacktrace 2>&1 | tee "$LOG_FILE"
+          fi
+
+          # Locate and validate generated Debug APK
+          APK_PATH=$(find "$BUILD_DIR" -path "*/build/outputs/apk/*" -name "*.apk" ! -name "*-unsigned.apk" | head -n 1 || true)
+          if [[ -z "$APK_PATH" ]]; then
+            APK_PATH=$(find "$BUILD_DIR" -path "*/build/outputs/apk/*" -name "*.apk" | head -n 1 || true)
+          fi
+          if [[ -z "$APK_PATH" || ! -f "$APK_PATH" ]]; then
+            echo "Gradle succeeded but no APK file was produced."
+            exit 1
+          fi
+
+          python3 - "$APK_PATH" <<'PY'
+          import sys, zipfile
+          apk = sys.argv[1]
+          with zipfile.ZipFile(apk, "r") as zf:
+              if "AndroidManifest.xml" not in zf.namelist():
+                  raise SystemExit("Invalid APK: missing AndroidManifest.xml")
+              if zf.testzip() is not None:
+                  raise SystemExit("Invalid APK: corrupted ZIP entry")
+          print(f"Verified APK: {apk}")
+          PY
+
+          mkdir -p /tmp/zip2apk_output
+          APK_NAME=$(basename "$APK_PATH")
+          cp "$APK_PATH" "/tmp/zip2apk_output/$APK_NAME"
+          echo "apk_path=/tmp/zip2apk_output/$APK_NAME" >> "$GITHUB_OUTPUT"
+          echo "apk_name=$APK_NAME" >> "$GITHUB_OUTPUT"
+
+      - name: Upload temporary Debug APK artifact (1-day zero-budget retention)
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: zip2apk-${{ inputs.build_id }}
+          path: ${{ steps.compile.outputs.apk_path }}
+          retention-days: 1
+          if-no-files-found: error
+
+      - name: Report final logs and status to backend
+        if: always() && inputs.callback_url != ''
+        shell: bash
+        env:
+          CALLBACK_URL: ${{ inputs.callback_url }}
+          WORKER_TOKEN: ${{ inputs.worker_token }}
+          JOB_STATUS: ${{ job.status }}
+          RUN_ID: ${{ github.run_id }}
+          APK_NAME: ${{ steps.compile.outputs.apk_name }}
+        run: |
+          python3 - <<'PY'
+          import json, os, urllib.request
+          from pathlib import Path
+
+          log_path = Path("/tmp/zip2apk_build.log")
+          lines = []
+          if log_path.exists():
+              lines = log_path.read_text(encoding="utf-8", errors="ignore").splitlines()[-200:]
+
+          gh_status = os.environ.get("JOB_STATUS", "failure").lower()
+          mapped_status = "BUILDING" if gh_status == "success" else "FAILED"
+          message = (
+              "APK artifact uploaded; finalizing verification on backend..."
+              if gh_status == "success"
+              else "Gradle compilation failed on cloud runner. Check build logs."
+          )
+
+          payload = json.dumps({
+              "status": mapped_status,
+              "message": message,
+              "github_run_id": int(os.environ["RUN_ID"]),
+              "apk_filename": os.environ.get("APK_NAME") or None,
+              "logs": lines,
+              "error_code": None if gh_status == "success" else "GRADLE_BUILD_FAILED",
+          }).encode("utf-8")
+
+          req = urllib.request.Request(
+              os.environ["CALLBACK_URL"],
+              data=payload,
+              headers={
+                  "Content-Type": "application/json",
+                  "X-Worker-Token": os.environ["WORKER_TOKEN"],
+              },
+              method="POST",
+          )
+          try:
+              with urllib.request.urlopen(req, timeout=15):
+                  pass
+          except Exception as exc:
+              print(f"Callback warning: {exc}")
+          PY
+
+      - name: Clean ephemeral workspace
+        if: always()
+        shell: bash
+        run: rm -rf /tmp/zip2apk_workspace /tmp/zip2apk_output /tmp/zip2apk_build.log

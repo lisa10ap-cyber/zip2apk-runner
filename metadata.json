@@ -1,0 +1,6 @@
+{
+  "name": "Zip2Apk",
+  "description": "Zero-budget automatic Android source-code ZIP to APK builder powered by FastAPI and GitHub Actions.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

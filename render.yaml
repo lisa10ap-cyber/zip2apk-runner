@@ -1,0 +1,42 @@
+# Zero-Budget Render Blueprint for ZIP2APK FastAPI Backend
+# Deploy directly from Android Chrome via https://dashboard.render.com/blueprints
+# Plan is explicitly locked to 'free' so no billing is activated automatically.
+
+services:
+  - type: web
+    name: zip2apk-backend
+    runtime: docker
+    plan: free
+    rootDir: backend
+    dockerfilePath: ./Dockerfile
+    healthCheckPath: /api/v1/health
+    autoDeploy: true
+    envVars:
+      - key: ZIP2APK_API_KEY
+        generateValue: true
+      - key: ZIP2APK_PUBLIC_BASE_URL
+        sync: false
+      - key: GITHUB_TOKEN
+        sync: false
+      - key: GITHUB_REPO_OWNER
+        sync: false
+      - key: GITHUB_REPO_NAME
+        value: zip2apk-runner
+      - key: GITHUB_WORKFLOW_FILE
+        value: android-build.yml
+      - key: GITHUB_REF
+        value: main
+      - key: ZIP2APK_MAX_UPLOAD_MB
+        value: "50"
+      - key: ZIP2APK_MAX_EXTRACTED_MB
+        value: "200"
+      - key: ZIP2APK_MAX_FILES
+        value: "4000"
+      - key: ZIP2APK_MAX_CONCURRENT_BUILDS
+        value: "2"
+      - key: ZIP2APK_DAILY_BUILD_LIMIT
+        value: "20"
+      - key: ZIP2APK_MONTHLY_BUILD_MINUTES_LIMIT
+        value: "1800"
+      - key: ZIP2APK_JOB_TTL_HOURS
+        value: "24"
