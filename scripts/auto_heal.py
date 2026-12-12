@@ -6,12 +6,13 @@ import shutil
 import stat
 import subprocess
 import sys
-import urllib.error
+import time
 import urllib.request
 from pathlib import Path
 
-MAX_AI_RETRIES = 3
+MAX_REPAIR_CYCLES = 3
 DEFAULT_GRADLE_VERSION = "8.11.1"
+LOCAL_MODEL = "qwen2.5-coder:3b"
 
 
 def log(msg: str) -> None:
@@ -28,12 +29,11 @@ def load_skill_tunnel() -> str:
             log(f"Loaded skill from GitHub tunnel: skills/{md.name}")
     skill_text = "\n\n".join(chunks).strip()
     if not skill_text:
-        skill_text = "You are a Senior Android & Gradle Build Engineer. Fix all errors and prepare files for the next stage."
+        skill_text = "You are a Senior Android & Gradle Build Engineer. Fix all errors and prepare files for the next build stage."
     return (
         f"{skill_text}\n\n"
-        "OUTPUT FORMAT (STRICT RAW JSON ONLY, NO MARKDOWN):\n"
-        '{"analysis": "root cause and next-step prep", "commands": ["optional shell cmd"], '
-        '"files": [{"path": "relative/path", "content": "full file text"}]}'
+        "Respond ONLY with a valid JSON object matching this exact schema:\n"
+        '{"analysis": "brief root cause", "files": [{"path": "relative/path", "content": "complete full file content"}]}'
     )
 
 
@@ -55,11 +55,7 @@ def set_gradle_wrapper_version(project_dir: Path, version: str) -> bool:
     if not props.is_file():
         sys_gradle = shutil.which("gradle")
         if sys_gradle:
-            subprocess.run(
-                [sys_gradle, "wrapper", "--gradle-version", version],
-                cwd=project_dir,
-                check=False,
-            )
+            subprocess.run([sys_gradle, "wrapper", "--gradle-version", version], cwd=project_dir, check=False)
     if props.is_file():
         text = props.read_text(encoding="utf-8", errors="ignore")
         new_url = f"distributionUrl=https\\://services.gradle.org/distributions/gradle-{version}-bin.zip"
@@ -141,15 +137,13 @@ def prepare_environment(project_dir: Path) -> None:
 def apply_skill_rule_repairs(project_dir: Path, build_output: str) -> bool:
     changed = False
 
-    # Rule 1: Auto-upgrade Gradle wrapper when AGP demands a newer Gradle version
+    # Rule 1: Upgrade Gradle wrapper when AGP demands newer Gradle
     m_gradle = re.search(r"Minimum supported Gradle version is ([0-9]+(?:\.[0-9]+)+)", build_output)
     if m_gradle:
-        req_ver = m_gradle.group(1)
-        log(f"Skill Repair: Upgrading Gradle wrapper to required version {req_ver}...")
-        if set_gradle_wrapper_version(project_dir, req_ver):
+        if set_gradle_wrapper_version(project_dir, m_gradle.group(1)):
             changed = True
 
-    # Rule 2: Auto-inject missing namespace from AndroidManifest package attribute
+    # Rule 2: Inject missing namespace from AndroidManifest.xml
     if "Namespace not specified" in build_output:
         manifest = project_dir / "app" / "src" / "main" / "AndroidManifest.xml"
         if manifest.is_file():
@@ -160,24 +154,82 @@ def apply_skill_rule_repairs(project_dir: Path, build_output: str) -> bool:
                     if bg.is_file():
                         txt = bg.read_text(encoding="utf-8", errors="ignore")
                         if "namespace" not in txt and "android {" in txt:
-                            txt = txt.replace("android {", f'android {{\n    namespace = "{pkg}"', 1)
-                            bg.write_text(txt, encoding="utf-8")
-                            log(f"Skill Repair: Injected namespace '{pkg}' into {bg.name}")
+                            bg.write_text(txt.replace("android {", f'android {{\n    namespace = "{pkg}"', 1), encoding="utf-8")
+                            log(f"Skill Rule Fix: Added namespace '{pkg}'")
                             changed = True
+
+    # Rule 3: Bump compileSdk when a dependency requires a higher SDK version
+    m_sdk = re.search(r"(?:compile against version|requires compileSdk)\s+(\d+)", build_output)
+    if m_sdk:
+        req_sdk = m_sdk.group(1)
+        for bg in (project_dir / "app" / "build.gradle.kts", project_dir / "app" / "build.gradle"):
+            if bg.is_file():
+                txt = bg.read_text(encoding="utf-8", errors="ignore")
+                new_txt = re.sub(r"(compileSdk\s*=?\s*)\d+", rf"\g<1>{req_sdk}", txt)
+                if new_txt != txt:
+                    bg.write_text(new_txt, encoding="utf-8")
+                    log(f"Skill Rule Fix: Bumped compileSdk to {req_sdk}")
+                    changed = True
+
+    # Rule 4: Enable buildConfig if BuildConfig reference fails
+    if "Unresolved reference: BuildConfig" in build_output or "Unresolved reference 'BuildConfig'" in build_output:
+        for bg in (project_dir / "app" / "build.gradle.kts", project_dir / "app" / "build.gradle"):
+            if bg.is_file():
+                txt = bg.read_text(encoding="utf-8", errors="ignore")
+                if "buildConfig" not in txt and "android {" in txt:
+                    bg.write_text(txt.replace("android {", "android {\n    buildFeatures {\n        buildConfig = true\n    }", 1), encoding="utf-8")
+                    log("Skill Rule Fix: Enabled buildConfig = true")
+                    changed = True
+
+    # Rule 5: Fix missing android:exported in AndroidManifest.xml
+    if "android:exported needs to be explicitly specified" in build_output:
+        manifest = project_dir / "app" / "src" / "main" / "AndroidManifest.xml"
+        if manifest.is_file():
+            m_txt = manifest.read_text(encoding="utf-8", errors="ignore")
+            def add_exported(match: re.Match) -> str:
+                tag = match.group(0)
+                if "android:exported" in tag:
+                    return tag
+                has_filter = "<intent-filter" in tag
+                val = "true" if has_filter else "false"
+                return re.sub(r"<(activity|service|receiver)\b", rf'<\1 android:exported="{val}"', tag, count=1)
+            fixed_m = re.sub(r"<(activity|service|receiver)\b[\s\S]*?(?:/>|</\1>)", add_exported, m_txt)
+            if fixed_m != m_txt:
+                manifest.write_text(fixed_m, encoding="utf-8")
+                log("Skill Rule Fix: Added missing android:exported attributes")
+                changed = True
 
     return changed
 
 
-def run_gradle(project_dir: Path) -> tuple[int, str]:
-    task = os.environ.get("GRADLE_TASK", ":app:assembleDebug").strip() or ":app:assembleDebug"
-    gradlew = project_dir / "gradlew"
-    cmd = ["./gradlew", task, "--no-daemon", "--stacktrace"] if gradlew.exists() else ["gradle", task, "--no-daemon", "--stacktrace"]
-    clean_env = {k: v for k, v in os.environ.items() if k not in ("GITHUB_TOKEN", "GROQ_API_KEY", "OPENROUTER_API_KEY")}
-    log(f"Running: {' '.join(cmd)}")
-    proc = subprocess.run(cmd, cwd=project_dir, env=clean_env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
-    out = proc.stdout or ""
-    print(out, flush=True)
-    return proc.returncode, out
+def ensure_local_ollama() -> bool:
+    if not shutil.which("ollama"):
+        log("Installing local open-source AI engine (Ollama) inside runner...")
+        subprocess.run(
+            "which zstd >/dev/null 2>&1 || (sudo apt-get update -qq && sudo apt-get install -y -qq zstd)",
+            shell=True, check=False,
+        )
+        res = subprocess.run("curl -fsSL https://ollama.com/install.sh | sh", shell=True, check=False)
+        if res.returncode != 0 or not shutil.which("ollama"):
+            log("Failed to install local Ollama.")
+            return False
+
+    try:
+        urllib.request.urlopen("http://127.0.0.1:11434/api/tags", timeout=2)
+    except Exception:
+        log("Starting local Ollama server...")
+        subprocess.Popen(["ollama", "serve"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        for _ in range(25):
+            time.sleep(1)
+            try:
+                urllib.request.urlopen("http://127.0.0.1:11434/api/tags", timeout=2)
+                break
+            except Exception:
+                pass
+
+    log(f"Loading local coding model ({LOCAL_MODEL}) — no API key required...")
+    pull = subprocess.run(["ollama", "pull", LOCAL_MODEL], check=False)
+    return pull.returncode == 0
 
 
 def collect_context(project_dir: Path, build_output: str) -> dict[str, str]:
@@ -205,77 +257,57 @@ def collect_context(project_dir: Path, build_output: str) -> dict[str, str]:
         if rel in seen:
             continue
         seen.add(rel)
-        txt = p.read_text(encoding="utf-8", errors="replace")[:5000]
-        if total + len(txt) > 12500:
+        txt = p.read_text(encoding="utf-8", errors="replace")[:4500]
+        if total + len(txt) > 11000:
             break
         result[rel] = txt
         total += len(txt)
     return result
 
 
-def call_free_ai(system_skill: str, build_output: str, files_map: dict[str, str]) -> dict | None:
-    providers = []
-    groq_key = os.environ.get("GROQ_API_KEY", "").strip()
-    or_key = os.environ.get("OPENROUTER_API_KEY", "").strip()
-    if groq_key:
-        providers.append(("https://api.groq.com/openai/v1/chat/completions", groq_key, "openai/gpt-oss-120b"))
-        providers.append(("https://api.groq.com/openai/v1/chat/completions", groq_key, "openai/gpt-oss-20b"))
-    if or_key:
-        providers.append(("https://openrouter.ai/api/v1/chat/completions", or_key, "openrouter/free"))
-        providers.append(("https://openrouter.ai/api/v1/chat/completions", or_key, "google/gemma-4-31b-it:free"))
-
-    if not providers:
-        log("No external LLM API key set; relying on built-in Skill Tunnel rules.")
+def call_local_ai(system_skill: str, build_output: str, files_map: dict[str, str]) -> dict | None:
+    if not ensure_local_ollama():
         return None
 
-    tail = "\n".join(build_output.splitlines()[-80:])
+    tail = "\n".join(build_output.splitlines()[-70:])
     fblock = "\n\n".join(f"=== {k} ===\n{v}" for k, v in files_map.items())
-    user_msg = f"Repair this Android build failure and prepare files for next stages:\n\nERROR LOG:\n{tail}\n\nFILES:\n{fblock}"
+    user_msg = f"Fix the Android build error shown below and prepare files for the next step:\n\nERROR LOG:\n{tail}\n\nFILES:\n{fblock}"
 
-    for url, key, model in providers:
-        log(f"Calling open-source model ({model})...")
-        body = json.dumps({
-            "model": model,
-            "messages": [
-                {"role": "system", "content": system_skill},
-                {"role": "user", "content": user_msg},
-            ],
-            "temperature": 0.1,
-            "max_tokens": 4096,
-        }).encode("utf-8")
-        req = urllib.request.Request(
-            url,
-            data=body,
-            headers={
-                "Authorization": f"Bearer {key}",
-                "Content-Type": "application/json",
-            },
-            method="POST",
-        )
-        try:
-            with urllib.request.urlopen(req, timeout=90) as resp:
-                raw = resp.read().decode("utf-8", errors="replace")
-            data = json.loads(raw)
-            content = (data.get("choices") or [{}])[0].get("message", {}).get("content", "").strip()
-            content = re.sub(r"^```(?:json)?\s*|\s*```$", "", content)
-            m = re.search(r"\{.*\}", content, re.DOTALL)
-            if m:
-                return json.loads(m.group(0))
-        except Exception as exc:
-            log(f"Model {model} failed: {exc}")
+    log(f"Running local AI code repair with {LOCAL_MODEL}...")
+    body = json.dumps({
+        "model": LOCAL_MODEL,
+        "messages": [
+            {"role": "system", "content": system_skill},
+            {"role": "user", "content": user_msg},
+        ],
+        "format": "json",
+        "stream": False,
+        "options": {"temperature": 0.1, "num_ctx": 8192},
+    }).encode("utf-8")
+
+    req = urllib.request.Request(
+        "http://127.0.0.1:11434/api/chat",
+        data=body,
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=240) as resp:
+            raw = resp.read().decode("utf-8", errors="replace")
+        data = json.loads(raw)
+        content = (data.get("message") or {}).get("content", "").strip()
+        m = re.search(r"\{.*\}", content, re.DOTALL)
+        if m:
+            return json.loads(m.group(0))
+    except Exception as exc:
+        log(f"Local AI error: {exc}")
     return None
 
 
 def apply_ai_plan(project_dir: Path, plan: dict) -> int:
-    log(f"AI Repair Plan: {plan.get('analysis', '')}")
+    log(f"Local AI Repair Plan: {plan.get('analysis', '')}")
     root_res = project_dir.resolve()
-    clean_env = {k: v for k, v in os.environ.items() if k not in ("GITHUB_TOKEN", "GROQ_API_KEY", "OPENROUTER_API_KEY")}
     count = 0
-    for cmd in plan.get("commands", []):
-        if isinstance(cmd, str) and cmd.strip():
-            log(f"Executing prep command: {cmd.strip()}")
-            subprocess.run(cmd.strip(), shell=True, cwd=project_dir, env=clean_env, check=False)
-            count += 1
     for f in plan.get("files", []):
         rel = (f.get("path") or "").strip().lstrip("/")
         txt = f.get("content")
@@ -293,6 +325,18 @@ def apply_ai_plan(project_dir: Path, plan: dict) -> int:
     return count
 
 
+def run_gradle(project_dir: Path) -> tuple[int, str]:
+    task = os.environ.get("GRADLE_TASK", ":app:assembleDebug").strip() or ":app:assembleDebug"
+    gradlew = project_dir / "gradlew"
+    cmd = ["./gradlew", task, "--no-daemon", "--stacktrace"] if gradlew.exists() else ["gradle", task, "--no-daemon", "--stacktrace"]
+    clean_env = {k: v for k, v in os.environ.items() if k not in ("GITHUB_TOKEN", "GROQ_API_KEY", "OPENROUTER_API_KEY")}
+    log(f"Running: {' '.join(cmd)}")
+    proc = subprocess.run(cmd, cwd=project_dir, env=clean_env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
+    out = proc.stdout or ""
+    print(out, flush=True)
+    return proc.returncode, out
+
+
 def main() -> int:
     system_skill = load_skill_tunnel()
     project_dir = find_project_dir()
@@ -303,12 +347,12 @@ def main() -> int:
         log("APK build succeeded!")
         return 0
 
-    for attempt in range(1, MAX_AI_RETRIES + 1):
-        log(f"Skill-guided repair cycle {attempt}/{MAX_AI_RETRIES}...")
+    for attempt in range(1, MAX_REPAIR_CYCLES + 1):
+        log(f"Zero-Key Repair Cycle {attempt}/{MAX_REPAIR_CYCLES}...")
         fixed_by_rule = apply_skill_rule_repairs(project_dir, out)
         if not fixed_by_rule:
             ctx = collect_context(project_dir, out)
-            plan = call_free_ai(system_skill, out, ctx)
+            plan = call_local_ai(system_skill, out, ctx)
             if not plan or apply_ai_plan(project_dir, plan) == 0:
                 break
 
