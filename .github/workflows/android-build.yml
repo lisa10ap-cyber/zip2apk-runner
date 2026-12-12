@@ -44,6 +44,7 @@ on:
 
 permissions:
   contents: read
+  models: read
 
 concurrency:
   group: zip2apk-build-${{ inputs.build_id }}
@@ -85,6 +86,12 @@ jobs:
           fi
           echo "validated_task=$GRADLE_TASK" >> "$GITHUB_OUTPUT"
 
+      - name: Checkout auto-heal script
+        uses: actions/checkout@v4
+        with:
+          sparse-checkout: scripts
+          sparse-checkout-cone-mode: false
+
       - name: Set up OpenJDK ${{ inputs.jdk_version }}
         uses: actions/setup-java@v4
         with:
@@ -107,10 +114,10 @@ jobs:
           import json, os, urllib.request
           payload = json.dumps({
               "status": "BUILDING",
-              "message": "Ephemeral cloud runner started Gradle compilation.",
+              "message": "Ephemeral cloud runner started environment prep and Gradle compilation.",
               "github_run_id": int(os.environ["RUN_ID"]),
               "github_run_url": os.environ["RUN_URL"],
-              "logs": ["[RUNNER] Provisioned Ubuntu runner with OpenJDK and Android SDK."]
+              "logs": ["[RUNNER] Provisioned Ubuntu runner with OpenJDK, Android SDK, and Auto-Heal AI."]
           }).encode("utf-8")
           req = urllib.request.Request(
               os.environ["CALLBACK_URL"],
@@ -194,32 +201,20 @@ jobs:
           fi
           echo "build_dir=$BUILD_DIR" >> "$GITHUB_OUTPUT"
 
-      - name: Compile Android Debug APK (isolated from runner secrets)
+      - name: Compile Android Debug APK (with Auto-Heal AI)
         id: compile
         shell: bash
         env:
           BUILD_DIR: ${{ steps.extract.outputs.build_dir }}
           GRADLE_TASK: ${{ steps.validate.outputs.validated_task }}
           GRADLE_OPTS: "-Xmx2048m -Dorg.gradle.daemon=false -Dorg.gradle.workers.max=2"
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
+          LOG_FILE="/tmp/zip2apk_build.log"
           cd "$BUILD_DIR"
 
-          # Accept Android SDK licenses and ensure local.properties points to runner SDK
-          yes | sdkmanager --licenses >/dev/null 2>&1 || true
-          if [[ -n "${ANDROID_HOME:-}" ]]; then
-            printf "sdk.dir=%s\n" "$ANDROID_HOME" > local.properties
-          elif [[ -n "${ANDROID_SDK_ROOT:-}" ]]; then
-            printf "sdk.dir=%s\n" "$ANDROID_SDK_ROOT" > local.properties
-          fi
-
-          LOG_FILE="/tmp/zip2apk_build.log"
-          if [[ -f "./gradlew" ]]; then
-            chmod +x ./gradlew
-            ./gradlew "$GRADLE_TASK" --no-daemon --stacktrace 2>&1 | tee "$LOG_FILE"
-          else
-            gradle "$GRADLE_TASK" --no-daemon --stacktrace 2>&1 | tee "$LOG_FILE"
-          fi
+          python3 "$GITHUB_WORKSPACE/scripts/auto_heal.py" 2>&1 | tee "$LOG_FILE"
 
           # Locate and validate generated Debug APK
           APK_PATH=$(find "$BUILD_DIR" -path "*/build/outputs/apk/*" -name "*.apk" ! -name "*-unsigned.apk" | head -n 1 || true)
@@ -227,7 +222,7 @@ jobs:
             APK_PATH=$(find "$BUILD_DIR" -path "*/build/outputs/apk/*" -name "*.apk" | head -n 1 || true)
           fi
           if [[ -z "$APK_PATH" || ! -f "$APK_PATH" ]]; then
-            echo "Gradle succeeded but no APK file was produced."
+            echo "Gradle succeeded but no APK file was produced." | tee -a "$LOG_FILE"
             exit 1
           fi
 
